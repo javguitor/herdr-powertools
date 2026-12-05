@@ -17,7 +17,7 @@ import shutil
 import sys
 import time
 
-GLOBAL = {"cmd-z": "alt-z", "cmd-o": "alt-o"}
+GLOBAL = {"cmd-z": "alt-z", "cmd-o": "alt-o", "cmd-shift-u": "alt-u"}
 # ctrl-shift-x is the global pane.close.
 SCOPED = {"cmd-shift-x": "ctrl-alt-x"}
 
