@@ -1,4 +1,5 @@
 // collect.mjs: token usage of Claude Code and Codex on this machine, as one JSON document.
+// pi's replies on an OpenAI plan count as Codex (they spend the same plan): see PI_PLANS.
 //
 //   node collect.mjs [flags]
 //   node --input-type=module -e "$(cat collect.mjs)" -- [flags]
@@ -105,6 +106,11 @@ const tokSum = (t) => (t.in || 0) + (t.out || 0) + (t.cr || 0) + (t.cw || 0);
 
 const CLAUDE_NEEDLES = ['"usage":{', '"type":"cost-state"', '"type":"ai-title"'];
 const CODEX_NEEDLES = ['"type":"session_meta"', '"type":"turn_context"', '"type":"token_count"'];
+const PI_NEEDLES = ['"type":"session"', '"role":"assistant"'];
+const needlesOf = (agent) => (agent === 'claude' ? CLAUDE_NEEDLES : agent === 'pi' ? PI_NEEDLES : CODEX_NEEDLES);
+// pi's providers whose replies spend a plan counted here, by the agent that plan is shown under.
+// claude-bridge runs Claude Code, whose own transcripts already hold those replies.
+const PI_PLANS = { openai: 'codex', 'openai-codex': 'codex' };
 
 // ---------------------------------------------------------------- arguments
 
@@ -325,6 +331,7 @@ function findSources(home) {
   };
   add('claude', [path.join(home, '.claude', 'projects')]);
   add('codex', [path.join(home, '.codex', 'sessions'), path.join(home, '.codex', 'archived_sessions')]);
+  add('pi', [path.join(home, '.pi', 'agent', 'sessions')]);
   for (const s of src) {
     for (const r of s.roots) walk(r, s.files);
     s.files.sort();
@@ -677,6 +684,7 @@ class Collector {
     this.lines = 0;
     this.claude = new Map(); // file -> state
     this.codex = new Map();
+    this.pi = new Map();
     this.heads = new Map(); // file -> its first cwd, for files that are not on this disk
   }
 
@@ -686,6 +694,7 @@ class Collector {
     try { o = JSON.parse(s); } catch { this.bad++; return; }
     if (!o || typeof o !== 'object') { this.bad++; return; }
     if (src.agent === 'claude') this.claudeLine(src, file, o);
+    else if (src.agent === 'pi') this.piLine(src, file, o);
     else this.codexLine(src, file, o);
   }
 
@@ -756,6 +765,24 @@ class Collector {
     if (total !== undefined && total === st.prevTotal) return; // repeats the previous event
     if (total !== undefined) st.prevTotal = total;
     st.events.push({ ts, fp: JSON.stringify([info.total_token_usage ?? null, last]), model: st.model, u: last });
+  }
+
+  piLine(src, file, o) {
+    let st = this.pi.get(file);
+    if (!st) { st = { src, file, id: null, cwd: null, events: [] }; this.pi.set(file, st); }
+    if (o.type === 'session') {
+      if (!st.id && typeof o.id === 'string') st.id = o.id;
+      if (!st.cwd && typeof o.cwd === 'string' && o.cwd) st.cwd = o.cwd;
+      return;
+    }
+    const m = o.type === 'message' ? o.message : null;
+    if (!m || m.role !== 'assistant' || !Object.prototype.hasOwnProperty.call(PI_PLANS, m.provider)) return;
+    if (!m.usage || typeof m.usage !== 'object') return;
+    const ts = typeof m.timestamp === 'number' ? m.timestamp : Date.parse(o.timestamp);
+    if (!Number.isFinite(ts)) { this.bad++; return; }
+    // A forked session starts with a copy of its parent's entries: the response id names the reply.
+    const fp = m.responseId || `${o.id}@${ts}`;
+    st.events.push({ ts, fp, agent: PI_PLANS[m.provider], model: typeof m.model === 'string' && m.model ? m.model : 'unknown', u: m.usage });
   }
 }
 
@@ -969,6 +996,18 @@ function finish(col, sources, home, now) {
     if (cwd && st.src.where === 'host') raws.push({ path: cwd, where: st.src.where });
   }
 
+  // --- pi: one copy of each reply, the earliest (a forked session copies its parent's)
+  const pfiles = [...col.pi.values()].sort((a, b) => (a.file < b.file ? -1 : 1));
+  const pbest = new Map();
+  for (const st of pfiles) for (const ev of st.events) {
+    const b = pbest.get(ev.fp);
+    if (!b || ev.ts < b.ts) pbest.set(ev.fp, ev);
+  }
+  for (const st of pfiles) {
+    st.raw = st.cwd || '/';
+    if (st.cwd && st.src.where === 'host' && st.events.length) raws.push({ path: st.cwd, where: st.src.where });
+  }
+
   const mapProject = projectMapper(raws, wt);
 
   // --- Claude cost
@@ -1117,6 +1156,29 @@ function finish(col, sources, home, now) {
       const tok = tokSum(m);
       const c = codexCost(m.model, m);
       x.n++; x.tok += tok; if (sub) x.subTok += tok;
+      if (c !== null) x.cost = (x.cost ?? 0) + c;
+      x.models.set(m.model, (x.models.get(m.model) || 0) + tok);
+      if (m.ts < x.first) x.first = m.ts;
+      if (m.ts > x.last) x.last = m.ts;
+    }
+  }
+  for (const st of pfiles) {
+    const base = { agent: 'codex', where: st.src.where, box: st.src.box, project: st.src.project || mapProject(st.raw) };
+    const sid = `${st.src.id}:pi:${st.id || path.basename(st.file, '.jsonl')}`;
+    for (const ev of st.events) {
+      if (pbest.get(ev.fp) !== ev) continue;
+      const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? x : 0);
+      const m = { ts: ev.ts, model: ev.model, sub: false, in: num(ev.u.input), out: num(ev.u.output), cr: num(ev.u.cacheRead), cw: num(ev.u.cacheWrite) };
+      add(base, m, null, sid);
+      let x = xtops.get(sid);
+      if (!x) {
+        x = { agent: 'codex', sessionId: st.id || path.basename(st.file, '.jsonl'), project: base.project, where: base.where, box: base.box, title: 'pi session',
+          first: Infinity, last: -Infinity, n: 0, tok: 0, subTok: 0, cost: null, models: new Map() };
+        xtops.set(sid, x);
+      }
+      const tok = tokSum(m);
+      const c = codexCost(m.model, m);
+      x.n++; x.tok += tok;
       if (c !== null) x.cost = (x.cost ?? 0) + c;
       x.models.set(m.model, (x.models.get(m.model) || 0) + tok);
       if (m.ts < x.first) x.first = m.ts;
@@ -1524,11 +1586,11 @@ async function main(argv) {
         if (lastSrc) col.line(lastSrc, file, line);
       });
     };
-    await Promise.all([run('claude', CLAUDE_NEEDLES), run('codex', CODEX_NEEDLES)]);
+    await Promise.all([run('claude', CLAUDE_NEEDLES), run('codex', CODEX_NEEDLES), run('pi', PI_NEEDLES)]);
   } else {
     await containers; // the scan below blocks: docker's timeouts would fire late, and wrongly
     for (const s of sources) {
-      const needles = (s.agent === 'claude' ? CLAUDE_NEEDLES : CODEX_NEEDLES).map((n) => Buffer.from(n));
+      const needles = needlesOf(s.agent).map((n) => Buffer.from(n));
       for (const f of s.files) scanFile(f, needles, (line) => col.line(s, f, line));
     }
   }

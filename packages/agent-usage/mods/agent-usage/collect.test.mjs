@@ -949,3 +949,42 @@ test('Codex weeks: a temporary later reset does not hide the week that actually 
   fs.unlinkSync(oldFile);
   assert.deepEqual(read().limits.codex.weeks, expected);
 });
+
+test('pi: replies on an OpenAI plan count as Codex, once; claude-bridge and other providers are left out', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-pi-'));
+  const S = path.join(home, '.pi', 'agent', 'sessions', '--fixtures-pi-proj--');
+  const reply = (id, ts, provider, model, u, responseId) => ({
+    type: 'message', id, parentId: null, timestamp: new Date(ts).toISOString(),
+    message: {
+      role: 'assistant', provider, api: 'x', model, responseId, timestamp: ts, content: [{ type: 'text', text: '"role":"assistant" inside text' }],
+      usage: { input: u.in ?? 0, output: u.out ?? 0, cacheRead: u.cr ?? 0, cacheWrite: u.cw ?? 0, totalTokens: 0, cost: { total: 1 } },
+    },
+  });
+  const t1 = Date.parse('2026-11-24T09:00:00Z');
+  const t2 = Date.parse('2026-11-24T10:00:00Z');
+  put(path.join(S, 'a.jsonl'), jl(
+    { type: 'session', version: 3, id: 'pi-a', timestamp: '2026-11-24T08:59:00Z', cwd: '/fixtures/pi/proj' },
+    { type: 'message', id: 'u1', timestamp: '2026-11-24T08:59:30Z', message: { role: 'user', content: 'go' } },
+    reply('r1', t1, 'openai-codex', 'gpt-6.1-sol', { in: 100, out: 20, cr: 50 }, 'resp_1'),
+    reply('r2', t1 + 60000, 'claude-bridge', 'claude-opus-5-5', { in: 7, out: 7 }, 'resp_2'),
+    reply('r3', t1 + 120000, 'google', 'gemini-x', { in: 9, out: 9 }, 'resp_3'),
+  ));
+  // A fork: a copy of the parent's first reply, then one of its own.
+  put(path.join(S, 'b.jsonl'), jl(
+    { type: 'session', version: 3, id: 'pi-b', timestamp: '2026-11-24T09:30:00Z', cwd: '/fixtures/pi/proj' },
+    reply('r1', t1, 'openai-codex', 'gpt-6.1-sol', { in: 100, out: 20, cr: 50 }, 'resp_1'),
+    reply('r4', t2, 'openai', 'gpt-6.2-astra', { in: 30, out: 5 }, 'resp_4'),
+  ));
+  for (const mode of ['file', 'norg']) {
+    const doc = run(home, ['--no-state', '--no-devcontainers'], mode);
+    assert.equal(pick(doc.rows, { agent: 'claude' }).length, 0, mode);
+    const cx = pick(doc.rows, { agent: 'codex' }).sort((a, b) => (a.model < b.model ? -1 : 1));
+    assert.deepEqual(cx.map((r) => [r.model, r.n, r.in, r.out, r.cr, r.project]), [
+      ['gpt-6.1-sol', 1, 100, 20, 50, '/fixtures/pi/proj'],
+      ['gpt-6.2-astra', 1, 30, 5, 0, '/fixtures/pi/proj'],
+    ], mode);
+    close(cx[0].cost, (100 * 2.00 + 50 * 0.10 + 20 * 10.00) / 1e6, `${mode}: priced from CODEX_PRICES, not pi's own cost`);
+    const tops = doc.top.filter((t) => t.title === 'pi session').map((t) => [t.sessionId, t.agent, t.n]).sort();
+    assert.deepEqual(tops, [['pi-a', 'codex', 1], ['pi-b', 'codex', 1]], mode);
+  }
+});
